@@ -7,6 +7,8 @@
 #include <gui/modules/text_box.h>
 #include <storage/storage.h>
 #include <dialogs/dialogs.h>
+#include <infrared_worker.h>
+#include <flipper_format/flipper_format.h>
 #include <math.h>
 #include <string.h>
 
@@ -17,12 +19,37 @@
 #define OMNI_SCAN_MAX_DEPTH    6
 #define OMNI_SCAN_MAX_ITEMS    3000
 
+// --- CONSTANTES INFRAROUGE ---
+#define OMNI_IR_LIBRARY_DIR    "/ext/infrared"
+#define OMNI_IR_LIBRARY_PATH   "/ext/infrared/omnitool_captures.ir"
+#define OMNI_IR_LIST_MAX       200
+#define OMNI_IR_RAW_FREQUENCY  38000
+#define OMNI_IR_RAW_DUTY_CYCLE 0.33f
+
+typedef enum {
+    OmniCustomEventIrSignalReceived = 100,
+} OmniCustomEvent;
+
+// Copie du signal IR recu, remplie sur le thread de l'InfraredWorker.
+// (La librairie InfraredSignal haut niveau n'est pas exposee aux apps
+// externes par le SDK, donc le stockage/format de fichier est fait a la main
+// avec l'API FlipperFormat, qui elle est disponible.)
+typedef struct {
+    bool is_decoded;
+    InfraredProtocol protocol;
+    uint32_t address;
+    uint32_t command;
+    uint32_t raw_timings[MAX_TIMINGS_AMOUNT];
+    size_t raw_timings_count;
+} OmniIrCapture;
+
 // --- ENUMERATIONS ---
 typedef enum {
     OmniViewSubmenuMain,
     OmniViewSubmenuNFC,
     OmniViewSubmenuSubGhz,
     OmniViewSubmenuData,
+    OmniViewSubmenuIr,
     OmniViewPopupWait,
     OmniViewTextBox,
 } OmniView;
@@ -40,6 +67,8 @@ typedef enum {
     OmniEventSubGhzCC1101Debug,
     OmniEventDataAnalyzeFile,
     OmniEventDataSdInfo,
+    OmniEventIrLearn,
+    OmniEventIrLibrary,
 } OmniEvent;
 
 // --- STRUCTURE DE L'APP ---
@@ -52,9 +81,13 @@ typedef struct {
     Submenu* submenu_nfc;
     Submenu* submenu_subghz;
     Submenu* submenu_data;
+    Submenu* submenu_ir;
     Popup* popup;
     TextBox* text_box;
     FuriString* report;
+    InfraredWorker* ir_worker;
+    OmniIrCapture ir_capture;
+    bool ir_rx_active;
 } OmniApp;
 
 // --- STATISTIQUES DE DOSSIER ---
@@ -85,6 +118,17 @@ static uint32_t omni_navigation_back_to_main_callback(void* context) {
 static uint32_t omni_navigation_back_to_data_callback(void* context) {
     UNUSED(context);
     return OmniViewSubmenuData;
+}
+
+// Depuis le popup: annule une capture IR en cours avant de revenir en arriere.
+static uint32_t omni_navigation_back_from_popup_callback(void* context) {
+    OmniApp* app = context;
+    if(app->ir_rx_active) {
+        infrared_worker_rx_stop(app->ir_worker);
+        app->ir_rx_active = false;
+        return OmniViewSubmenuIr;
+    }
+    return OmniViewSubmenuMain;
 }
 
 // --- OUTILS D'ANALYSE ---
@@ -341,6 +385,222 @@ static void omni_action_sd_info(OmniApp* app) {
     }
 }
 
+// --- INFRAROUGE ---
+
+// Appelee sur le thread de l'InfraredWorker des qu'un signal est recu.
+// On copie les donnees tout de suite: le buffer fourni par le worker n'est
+// valable que pendant l'appel.
+static void omni_ir_worker_rx_callback(void* context, InfraredWorkerSignal* received_signal) {
+    OmniApp* app = context;
+    OmniIrCapture* capture = &app->ir_capture;
+
+    capture->is_decoded = infrared_worker_signal_is_decoded(received_signal);
+
+    if(capture->is_decoded) {
+        const InfraredMessage* message = infrared_worker_get_decoded_signal(received_signal);
+        capture->protocol = message->protocol;
+        capture->address = message->address;
+        capture->command = message->command;
+    } else {
+        const uint32_t* timings;
+        size_t timings_cnt;
+        infrared_worker_get_raw_signal(received_signal, &timings, &timings_cnt);
+        if(timings_cnt > MAX_TIMINGS_AMOUNT) {
+            timings_cnt = MAX_TIMINGS_AMOUNT;
+        }
+        memcpy(capture->raw_timings, timings, timings_cnt * sizeof(uint32_t));
+        capture->raw_timings_count = timings_cnt;
+    }
+
+    view_dispatcher_send_custom_event(app->view_dispatcher, OmniCustomEventIrSignalReceived);
+}
+
+// Lance l'attente automatique d'un signal IR (annulable avec Back).
+static void omni_action_ir_learn_start(OmniApp* app) {
+    if(!app->ir_worker) {
+        app->ir_worker = infrared_worker_alloc();
+    }
+
+    infrared_worker_rx_enable_signal_decoding(app->ir_worker, true);
+    infrared_worker_rx_enable_blink_on_receiving(app->ir_worker, true);
+    infrared_worker_rx_set_received_signal_callback(
+        app->ir_worker, omni_ir_worker_rx_callback, app);
+    infrared_worker_rx_start(app->ir_worker);
+    app->ir_rx_active = true;
+
+    popup_set_header(app->popup, "Capture IR", 64, 8, AlignCenter, AlignTop);
+    popup_set_text(
+        app->popup,
+        "En attente d'un signal...\n(Back pour annuler)",
+        64,
+        30,
+        AlignCenter,
+        AlignTop);
+    view_dispatcher_switch_to_view(app->view_dispatcher, OmniViewPopupWait);
+}
+
+// Enregistre le signal recu dans la bibliotheque .ir (format cle/valeur
+// FlipperFormat, ecrit a la main) et prepare le rapport affiche a l'ecran.
+static void omni_action_ir_save_and_report(OmniApp* app) {
+    const OmniIrCapture* capture = &app->ir_capture;
+
+    furi_string_reset(app->report);
+    storage_common_mkdir(app->storage, OMNI_IR_LIBRARY_DIR);
+
+    FileInfo info;
+    bool is_new = (storage_common_stat(app->storage, OMNI_IR_LIBRARY_PATH, &info) != FSE_OK);
+
+    FuriString* name =
+        furi_string_alloc_printf("Signal_%lu", (unsigned long)furi_hal_rtc_get_timestamp());
+
+    FlipperFormat* ff = flipper_format_file_alloc(app->storage);
+    bool saved = flipper_format_file_open_append(ff, OMNI_IR_LIBRARY_PATH);
+
+    if(saved && is_new) {
+        saved = flipper_format_write_header_cstr(ff, "OmniTool IR Library", 1);
+    }
+
+    if(saved) {
+        saved = flipper_format_write_string_cstr(ff, "name", furi_string_get_cstr(name));
+    }
+
+    if(saved && capture->is_decoded) {
+        uint32_t address = capture->address;
+        uint32_t command = capture->command;
+        saved = flipper_format_write_string_cstr(ff, "type", "parsed") &&
+                flipper_format_write_string_cstr(
+                    ff, "protocol", infrared_get_protocol_name(capture->protocol)) &&
+                flipper_format_write_uint32(ff, "address", &address, 1) &&
+                flipper_format_write_uint32(ff, "command", &command, 1);
+    } else if(saved) {
+        uint32_t frequency = OMNI_IR_RAW_FREQUENCY;
+        float duty_cycle = OMNI_IR_RAW_DUTY_CYCLE;
+        uint32_t timings_count = (uint32_t)capture->raw_timings_count;
+        saved = flipper_format_write_string_cstr(ff, "type", "raw") &&
+                flipper_format_write_uint32(ff, "frequency", &frequency, 1) &&
+                flipper_format_write_float(ff, "duty_cycle", &duty_cycle, 1) &&
+                flipper_format_write_uint32(ff, "timings_count", &timings_count, 1) &&
+                flipper_format_write_hex(
+                    ff,
+                    "data",
+                    (const uint8_t*)capture->raw_timings,
+                    (uint16_t)(capture->raw_timings_count * sizeof(uint32_t)));
+    }
+
+    flipper_format_file_close(ff);
+    flipper_format_free(ff);
+
+    furi_string_cat_str(app->report, "=== Signal IR capture ===\n\n");
+    furi_string_cat_printf(app->report, "Nom: %s\n\n", furi_string_get_cstr(name));
+
+    if(capture->is_decoded) {
+        furi_string_cat_printf(
+            app->report, "Protocole: %s\n", infrared_get_protocol_name(capture->protocol));
+        furi_string_cat_printf(app->report, "Adresse: 0x%lX\n", (unsigned long)capture->address);
+        furi_string_cat_printf(app->report, "Commande: 0x%lX\n", (unsigned long)capture->command);
+    } else {
+        furi_string_cat_str(app->report, "Type: RAW (protocole non reconnu)\n");
+        furi_string_cat_printf(
+            app->report, "Echantillons: %u\n", (unsigned)capture->raw_timings_count);
+        furi_string_cat_printf(app->report, "Frequence: %d Hz\n", OMNI_IR_RAW_FREQUENCY);
+    }
+
+    furi_string_cat_printf(
+        app->report,
+        "\n%s\n",
+        saved ? "Enregistre dans la bibliotheque." : "Erreur: echec de l'enregistrement.");
+
+    furi_string_free(name);
+}
+
+// Liste les signaux precedemment enregistres dans la bibliotheque .ir.
+static void omni_action_ir_view_library(OmniApp* app) {
+    furi_string_reset(app->report);
+    furi_string_cat_str(app->report, "=== Bibliotheque IR ===\n\n");
+
+    FlipperFormat* ff = flipper_format_file_alloc(app->storage);
+    bool opened = flipper_format_file_open_existing(ff, OMNI_IR_LIBRARY_PATH);
+
+    if(!opened) {
+        furi_string_cat_str(app->report, "Aucun signal enregistre pour le moment.\n");
+        flipper_format_free(ff);
+        return;
+    }
+
+    FuriString* header = furi_string_alloc();
+    uint32_t version = 0;
+    flipper_format_read_header(ff, header, &version);
+
+    FuriString* name = furi_string_alloc();
+    FuriString* type = furi_string_alloc();
+    uint32_t count = 0;
+
+    while(count < OMNI_IR_LIST_MAX && flipper_format_read_string(ff, "name", name)) {
+        count++;
+        furi_string_cat_printf(
+            app->report, "%lu. %s\n", (unsigned long)count, furi_string_get_cstr(name));
+
+        if(!flipper_format_read_string(ff, "type", type)) break;
+
+        if(furi_string_cmp_str(type, "parsed") == 0) {
+            FuriString* protocol = furi_string_alloc();
+            uint32_t address = 0;
+            uint32_t command = 0;
+            flipper_format_read_string(ff, "protocol", protocol);
+            flipper_format_read_uint32(ff, "address", &address, 1);
+            flipper_format_read_uint32(ff, "command", &command, 1);
+            furi_string_cat_printf(
+                app->report,
+                "   %s  A:0x%lX  C:0x%lX\n",
+                furi_string_get_cstr(protocol),
+                (unsigned long)address,
+                (unsigned long)command);
+            furi_string_free(protocol);
+        } else {
+            uint32_t frequency = 0;
+            uint32_t timings_count = 0;
+            flipper_format_read_uint32(ff, "frequency", &frequency, 1);
+            flipper_format_read_uint32(ff, "timings_count", &timings_count, 1);
+            furi_string_cat_printf(
+                app->report,
+                "   RAW  %lu ech.  %lu Hz\n",
+                (unsigned long)timings_count,
+                (unsigned long)frequency);
+        }
+    }
+
+    if(count == 0) {
+        furi_string_cat_str(app->report, "Bibliotheque vide.\n");
+    } else {
+        furi_string_cat_printf(app->report, "\nTotal affiche: %lu\n", (unsigned long)count);
+        if(count >= OMNI_IR_LIST_MAX) {
+            furi_string_cat_str(app->report, "(liste tronquee a l'affichage)\n");
+        }
+    }
+
+    furi_string_free(name);
+    furi_string_free(type);
+    furi_string_free(header);
+    flipper_format_file_close(ff);
+    flipper_format_free(ff);
+}
+
+// Custom event: traite la reception asynchrone d'un signal IR.
+static bool omni_custom_event_callback(void* context, uint32_t event) {
+    OmniApp* app = context;
+
+    if(event == OmniCustomEventIrSignalReceived) {
+        infrared_worker_rx_stop(app->ir_worker);
+        app->ir_rx_active = false;
+        omni_action_ir_save_and_report(app);
+        text_box_set_focus(app->text_box, TextBoxFocusStart);
+        view_dispatcher_switch_to_view(app->view_dispatcher, OmniViewTextBox);
+        return true;
+    }
+
+    return false;
+}
+
 // --- CALLBACKS ---
 static void omni_submenu_callback(void* context, uint32_t index) {
     OmniApp* app = context;
@@ -354,6 +614,9 @@ static void omni_submenu_callback(void* context, uint32_t index) {
         break;
     case OmniEventMenuDataAnalysis:
         view_dispatcher_switch_to_view(app->view_dispatcher, OmniViewSubmenuData);
+        break;
+    case OmniEventMenuInfrared:
+        view_dispatcher_switch_to_view(app->view_dispatcher, OmniViewSubmenuIr);
         break;
     case OmniEventNFCFuzzer:
         popup_set_header(app->popup, "NFC Actif", 64, 10, AlignCenter, AlignTop);
@@ -381,6 +644,14 @@ static void omni_submenu_callback(void* context, uint32_t index) {
         text_box_set_focus(app->text_box, TextBoxFocusStart);
         view_dispatcher_switch_to_view(app->view_dispatcher, OmniViewTextBox);
         break;
+    case OmniEventIrLearn:
+        omni_action_ir_learn_start(app);
+        break;
+    case OmniEventIrLibrary:
+        omni_action_ir_view_library(app);
+        text_box_set_focus(app->text_box, TextBoxFocusStart);
+        view_dispatcher_switch_to_view(app->view_dispatcher, OmniViewTextBox);
+        break;
     }
 }
 
@@ -393,9 +664,13 @@ static OmniApp* omni_app_alloc() {
     app->submenu_nfc = submenu_alloc();
     app->submenu_subghz = submenu_alloc();
     app->submenu_data = submenu_alloc();
+    app->submenu_ir = submenu_alloc();
     app->popup = popup_alloc();
     app->text_box = text_box_alloc();
     app->report = furi_string_alloc();
+    app->ir_worker = NULL;
+    memset(&app->ir_capture, 0, sizeof(app->ir_capture));
+    app->ir_rx_active = false;
 
     submenu_add_item(
         app->submenu_main, "1. Ultimate NFC", OmniEventMenuNFC, omni_submenu_callback, app);
@@ -413,6 +688,8 @@ static OmniApp* omni_app_alloc() {
         OmniEventMenuDataAnalysis,
         omni_submenu_callback,
         app);
+    submenu_add_item(
+        app->submenu_main, "5. Infrarouge", OmniEventMenuInfrared, omni_submenu_callback, app);
 
     submenu_add_item(
         app->submenu_nfc, "NFC Operations", OmniEventNFCFuzzer, omni_submenu_callback, app);
@@ -432,6 +709,11 @@ static OmniApp* omni_app_alloc() {
     submenu_add_item(
         app->submenu_data, "Infos carte SD", OmniEventDataSdInfo, omni_submenu_callback, app);
 
+    submenu_add_item(
+        app->submenu_ir, "Apprendre un signal", OmniEventIrLearn, omni_submenu_callback, app);
+    submenu_add_item(
+        app->submenu_ir, "Voir la bibliotheque", OmniEventIrLibrary, omni_submenu_callback, app);
+
     view_dispatcher_add_view(
         app->view_dispatcher, OmniViewSubmenuMain, submenu_get_view(app->submenu_main));
     view_dispatcher_add_view(
@@ -440,6 +722,8 @@ static OmniApp* omni_app_alloc() {
         app->view_dispatcher, OmniViewSubmenuSubGhz, submenu_get_view(app->submenu_subghz));
     view_dispatcher_add_view(
         app->view_dispatcher, OmniViewSubmenuData, submenu_get_view(app->submenu_data));
+    view_dispatcher_add_view(
+        app->view_dispatcher, OmniViewSubmenuIr, submenu_get_view(app->submenu_ir));
     view_dispatcher_add_view(app->view_dispatcher, OmniViewPopupWait, popup_get_view(app->popup));
     view_dispatcher_add_view(
         app->view_dispatcher, OmniViewTextBox, text_box_get_view(app->text_box));
@@ -447,13 +731,18 @@ static OmniApp* omni_app_alloc() {
     view_dispatcher_set_event_callback_context(app->view_dispatcher, app);
     view_dispatcher_set_navigation_event_callback(
         app->view_dispatcher, omni_navigation_exit_callback);
+    view_dispatcher_set_custom_event_callback(app->view_dispatcher, omni_custom_event_callback);
     view_set_previous_callback(
         submenu_get_view(app->submenu_nfc), omni_navigation_back_to_main_callback);
     view_set_previous_callback(
         submenu_get_view(app->submenu_subghz), omni_navigation_back_to_main_callback);
     view_set_previous_callback(
         submenu_get_view(app->submenu_data), omni_navigation_back_to_main_callback);
-    view_set_previous_callback(popup_get_view(app->popup), omni_navigation_back_to_main_callback);
+    view_set_previous_callback(
+        submenu_get_view(app->submenu_ir), omni_navigation_back_to_main_callback);
+    view_set_context(popup_get_view(app->popup), app);
+    view_set_previous_callback(
+        popup_get_view(app->popup), omni_navigation_back_from_popup_callback);
     view_set_previous_callback(
         text_box_get_view(app->text_box), omni_navigation_back_to_data_callback);
 
@@ -466,6 +755,7 @@ static void omni_app_free(OmniApp* app) {
     view_dispatcher_remove_view(app->view_dispatcher, OmniViewSubmenuNFC);
     view_dispatcher_remove_view(app->view_dispatcher, OmniViewSubmenuSubGhz);
     view_dispatcher_remove_view(app->view_dispatcher, OmniViewSubmenuData);
+    view_dispatcher_remove_view(app->view_dispatcher, OmniViewSubmenuIr);
     view_dispatcher_remove_view(app->view_dispatcher, OmniViewPopupWait);
     view_dispatcher_remove_view(app->view_dispatcher, OmniViewTextBox);
 
@@ -473,9 +763,13 @@ static void omni_app_free(OmniApp* app) {
     submenu_free(app->submenu_nfc);
     submenu_free(app->submenu_subghz);
     submenu_free(app->submenu_data);
+    submenu_free(app->submenu_ir);
     popup_free(app->popup);
     text_box_free(app->text_box);
     furi_string_free(app->report);
+    if(app->ir_worker) {
+        infrared_worker_free(app->ir_worker);
+    }
     view_dispatcher_free(app->view_dispatcher);
 
     free(app);
