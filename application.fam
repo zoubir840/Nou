@@ -7,9 +7,9 @@ App(
     requires=[
         "gui",
     ],
-    stack_size=4 * 1024,
+    stack_size=8 * 1024,
     order=10,
     fap_category="Tools",
     fap_author="Community",
-    fap_description="Structure de base OmniTool - Interface ViewDispatcher",
+    fap_description="OmniTool - Menu ViewDispatcher avec analyse de fichiers et de la carte SD",
 )
